@@ -9,12 +9,14 @@ FastAPI + OpenVINO Runtime in one process. The model is loaded and compiled once
 | Method | Path          | Purpose                                         |
 |--------|---------------|-------------------------------------------------|
 | GET    | `/health`     | Liveness: process is up                         |
-| GET    | `/ready`      | Readiness: model loaded (200) or not (503)      |
-| POST   | `/v1/predict` | Classify 1..`MAX_IMAGES` images (multipart `files`) |
+| GET    | `/ready`      | Readiness: model loaded and Redis reachable (200) or not (503) |
+| POST   | `/v1/nonce`   | Issue a single-use nonce for app attestation    |
+| POST   | `/v1/predict` | Classify 1..`MAX_IMAGES` images (multipart `files`), attested |
 | GET    | `/docs`       | Interactive OpenAPI docs                        |
 
 ```bash
-curl -F files=@face1.jpg -F files=@face2.jpg http://localhost:8000/v1/predict
+curl -H "X-Device-Id: $DEVICE_ID" -H "X-Nonce: $NONCE" -H "X-Integrity-Token: $TOKEN" \
+     -F files=@face1.jpg -F files=@face2.jpg http://localhost:8000/v1/predict
 ```
 ```json
 {
@@ -27,21 +29,59 @@ curl -F files=@face1.jpg -F files=@face2.jpg http://localhost:8000/v1/predict
 ```
 `label` is `real` when `real_score >= THRESHOLD`. Results are returned in upload order.
 
-Errors: `400` undecodable image · `413` image larger than `MAX_IMAGE_BYTES` · `422` no files or more than `MAX_IMAGES` · `503` model not loaded.
+Errors: `400` undecodable image · `401` missing/invalid/reused nonce · `403` attestation failed · `413` image larger than `MAX_IMAGE_BYTES` · `422` no files or more than `MAX_IMAGES` · `503` model, Redis or Google unavailable.
+
+## App attestation (Android, Google Play Integrity)
+
+`/v1/predict` only accepts calls from your genuine app, installed from Google Play, on a genuine device.
+
+```
+App                                  API                          Google
+ |-- POST /v1/nonce {device_id} ----->|  store nonce->device (TTL)
+ |<-------------- {nonce} ------------|
+ |-- IntegrityManager.requestIntegrityToken(nonce) ---------------->|
+ |<------------------------------------------------- token --------|
+ |-- POST /v1/predict + X-Device-Id, X-Nonce, X-Integrity-Token --->|
+ |                                    |  consume nonce (single use, same device)
+ |                                    |-- decodeIntegrityToken --->|
+ |                                    |<-- verdicts ---------------|
+ |                                    |  check nonce, package, cert, PLAY_RECOGNIZED,
+ |<------------- results -------------|  MEETS_DEVICE_INTEGRITY, freshness
+```
+
+**Android client**
+- `device_id`: use `Settings.Secure.ANDROID_ID`. It's stable across reinstalls (resets on factory reset).
+- Use a *classic* Play Integrity request: `IntegrityTokenRequest.builder().setNonce(nonce)`. Get a new nonce for every predict call. Each nonce works once and expires after `NONCE_TTL_SECONDS`.
+- **Retrying:** a nonce is used up as soon as `/v1/predict` checks it, even if the call then fails (for example a `503` while Google is unavailable). This keeps a nonce from ever being replayed. Before any retry, get a new nonce and a new integrity token. Back off on `503` so you don't burn Play Integrity quota during an outage.
+
+**Server setup**
+1. In Play Console, link a Google Cloud project to the app and enable the Play Integrity API.
+2. Create a service account in that project, download its JSON key, and put it at `secrets/play-integrity.json`.
+3. Copy `.env.example` to `.env`, then set `ANDROID_PACKAGE_NAME` and (recommended) `ANDROID_CERT_SHA256_DIGESTS`. The digest values are listed in Play Console under *App integrity → App signing*.
+4. Run `docker compose up --build`.
+
+Redis stores only short-lived data, so persistence is off. Memory is capped at `REDIS_MAXMEMORY` (default `256mb`, roughly a million outstanding nonces). When the cap is reached, Redis evicts the keys closest to expiry first, so a flood of `/v1/nonce` calls can't take the server down. For a managed Redis, set the same `maxmemory` and `maxmemory-policy volatile-ttl`.
+
+For local development without a device, set `ATTESTATION_ENABLED=false`.
 
 ## Run locally
 
 ```bash
 uv sync
 uv run python scripts/make_dummy_model.py models   # skip if you have the real model
-MODEL_PATH=models/model.xml uv run uvicorn app.main:app --port 8000
+ATTESTATION_ENABLED=false MODEL_PATH=models/model.xml uv run uvicorn app.main:app --port 8000
 ```
 
 ## Run with Docker
 
 ```bash
+cp .env.example .env          # then edit
+docker compose up --build     # API + Redis
+```
+Or run without attestation (no Redis or Google needed):
+```bash
 docker build -t serve-ai-model .
-docker run -p 8000:8000 -v "$PWD/models:/models:ro" serve-ai-model
+docker run -p 8000:8000 -e ATTESTATION_ENABLED=false -v "$PWD/models:/models:ro" serve-ai-model
 ```
 The container runs as a non-root user and has a `HEALTHCHECK` on `/ready`. It runs one worker per container because each process loads its own copy of the model, so scale by adding replicas. In Kubernetes, point the liveness probe at `/health` and the readiness probe at `/ready`.
 
@@ -66,6 +106,15 @@ The model must take one NCHW image input (e.g. `[1,3,224,224]`) and return one `
 | `THRESHOLD`        | `0.5`                   | `real_score >= THRESHOLD` → `real`            |
 | `MAX_IMAGES`       | `10`                    | Max images per request                        |
 | `MAX_IMAGE_BYTES`  | `5242880`               | Max size of a single image (bytes)            |
+| `REDIS_URL`        | `redis://localhost:6379/0` | Redis for nonces (and rate limits)         |
+| `ATTESTATION_ENABLED` | `true`               | Require Play Integrity attestation on `/v1/predict` |
+| `ANDROID_PACKAGE_NAME` | — (required if enabled) | App package name                        |
+| `ANDROID_CERT_SHA256_DIGESTS` | `[]`         | Allowed signing-cert digests; empty = don't check |
+| `REQUIRED_DEVICE_VERDICTS` | `["MEETS_DEVICE_INTEGRITY"]` | Device verdicts that must be present |
+| `REQUIRE_LICENSED` | `false`                 | Also require `appLicensingVerdict=LICENSED`   |
+| `NONCE_TTL_SECONDS` | `300`                  | Nonce lifetime                                |
+| `INTEGRITY_MAX_AGE_SECONDS` | `300`          | Max age of the integrity token                |
+| `GOOGLE_APPLICATION_CREDENTIALS` | —         | Service-account JSON path for the Play Integrity API |
 
 ## Development
 
@@ -79,6 +128,7 @@ On each PR, CI runs lint and the tests, then builds the Docker image and smoke-t
 
 ```
 app/main.py         FastAPI app, lifespan model loading, routes
+app/attestation.py  Nonces + Play Integrity verification
 app/config.py       Env-driven settings
 app/model.py        SpoofModel: OpenVINO load/compile + batched predict
 app/preprocess.py   Image bytes -> normalized NCHW array

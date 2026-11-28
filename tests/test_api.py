@@ -6,6 +6,12 @@ from app.main import app
 from tests.helpers import make_image_bytes
 
 
+@pytest.fixture(autouse=True)
+def no_attestation(monkeypatch):
+    # Prediction behaviour is tested here; attestation has its own tests.
+    monkeypatch.setenv("ATTESTATION_ENABLED", "false")
+
+
 @pytest.fixture
 def client(dummy_model_path, monkeypatch):
     monkeypatch.setenv("MODEL_PATH", str(dummy_model_path))
