@@ -50,7 +50,7 @@ App                                  API                          Google
 ```
 
 **Android client**
-- `device_id`: use `Settings.Secure.ANDROID_ID`. It's stable across reinstalls (resets on factory reset), and the per-device rate limit is keyed on it.
+- `device_id`: use `Settings.Secure.ANDROID_ID`. It's stable across reinstalls (resets on factory reset).
 - Use a *classic* Play Integrity request: `IntegrityTokenRequest.builder().setNonce(nonce)`. Get a new nonce for every predict call. Each nonce works once and expires after `NONCE_TTL_SECONDS`.
 
 **Server setup**

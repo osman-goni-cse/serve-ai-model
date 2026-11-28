@@ -2,9 +2,11 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from app.attestation import DEVICE_ID_PATTERN
+
 
 class NonceRequest(BaseModel):
-    device_id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,128}$", description="Android ANDROID_ID")
+    device_id: str = Field(pattern=DEVICE_ID_PATTERN, description="Android ANDROID_ID")
 
 
 class NonceResponse(BaseModel):

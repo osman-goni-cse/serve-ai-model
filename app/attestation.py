@@ -8,6 +8,7 @@ Flow:
 """
 
 import logging
+import re
 import secrets
 import time
 from typing import Annotated, Any, Protocol
@@ -84,7 +85,11 @@ class PlayIntegrityDecoder:
         if resp.status_code != 200:
             logger.warning("Play Integrity API error %s: %s", resp.status_code, resp.text[:200])
             raise AttestationError(503, "attestation service unavailable")
-        return resp.json()["tokenPayloadExternal"]
+        try:
+            return resp.json()["tokenPayloadExternal"]
+        except (ValueError, KeyError) as exc:
+            logger.warning("Play Integrity API returned an unexpected body: %s", resp.text[:200])
+            raise AttestationError(503, "attestation service unavailable") from exc
 
 
 # ---------------------------------------------------------------- verdict checks
@@ -108,7 +113,10 @@ def check_verdict(
         fail("nonce mismatch")
     if request.get("requestPackageName") != settings.android_package_name:
         fail("package mismatch")
-    age = now - int(request.get("timestampMillis", 0)) / 1000
+    try:
+        age = now - int(request.get("timestampMillis", 0)) / 1000
+    except (TypeError, ValueError):
+        fail("token expired")
     if not -60 <= age <= settings.integrity_max_age_seconds:  # small allowance for clock skew
         fail("token expired")
 
@@ -134,7 +142,7 @@ def check_verdict(
 
 def require_attestation(
     request: Request,
-    x_device_id: Annotated[str | None, Header(pattern=DEVICE_ID_PATTERN)] = None,
+    x_device_id: Annotated[str | None, Header(max_length=128)] = None,
     x_nonce: Annotated[str | None, Header(max_length=512)] = None,
     x_integrity_token: Annotated[str | None, Header(max_length=16384)] = None,
 ) -> str | None:
@@ -148,6 +156,8 @@ def require_attestation(
             status.HTTP_401_UNAUTHORIZED,
             "X-Device-Id, X-Nonce and X-Integrity-Token headers are required",
         )
+    if not re.fullmatch(DEVICE_ID_PATTERN, x_device_id):
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "invalid X-Device-Id")
     try:
         valid_nonce = request.app.state.nonce_store.consume(x_nonce, x_device_id)
     except redis.RedisError as exc:

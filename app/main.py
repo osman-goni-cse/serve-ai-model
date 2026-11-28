@@ -31,11 +31,11 @@ async def lifespan(app: FastAPI):
     settings = get_settings()
     app.state.settings = settings
     app.state.redis = None
+    app.state.model = SpoofModel(settings.model_path, settings.device, settings.real_class_index)
     if settings.attestation_enabled:
+        app.state.integrity_decoder = build_integrity_decoder(settings)
         app.state.redis = build_redis(settings.redis_url)
         app.state.nonce_store = NonceStore(app.state.redis, settings.nonce_ttl_seconds)
-        app.state.integrity_decoder = build_integrity_decoder(settings)
-    app.state.model = SpoofModel(settings.model_path, settings.device, settings.real_class_index)
     yield
     app.state.model = None
     if app.state.redis is not None:
