@@ -128,6 +128,7 @@ def test_redis_down_returns_503(client, fake_redis, monkeypatch):
 def test_nonce_endpoint_disabled_when_attestation_off(dummy_model_path, monkeypatch):
     monkeypatch.setenv("MODEL_PATH", str(dummy_model_path))
     monkeypatch.setenv("ATTESTATION_ENABLED", "false")
+    monkeypatch.setenv("RATE_LIMIT_ENABLED", "false")
     get_settings.cache_clear()
     with TestClient(main.app) as c:
         assert c.post("/v1/nonce", json={"device_id": "dev1"}).status_code == 404

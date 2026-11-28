@@ -7,10 +7,11 @@ import redis
 from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile, status
 from fastapi.responses import JSONResponse
 
-from app.attestation import NonceStore, PlayIntegrityDecoder, require_attestation
+from app.attestation import NonceStore, PlayIntegrityDecoder
 from app.config import Settings, get_settings
 from app.model import SpoofModel
 from app.preprocess import InvalidImageError, preprocess
+from app.rate_limit import RateLimiter, enforce_nonce_rate_limit, enforce_rate_limit
 from app.schemas import NonceRequest, NonceResponse, Prediction, PredictResponse
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -31,11 +32,33 @@ async def lifespan(app: FastAPI):
     settings = get_settings()
     app.state.settings = settings
     app.state.redis = None
+    app.state.rate_limiter = None
+    app.state.nonce_rate_limiter = None
     app.state.model = SpoofModel(settings.model_path, settings.device, settings.real_class_index)
     if settings.attestation_enabled:
         app.state.integrity_decoder = build_integrity_decoder(settings)
+    # Redis last, so a failure above doesn't leave a client open.
+    if settings.attestation_enabled or settings.rate_limit_enabled:
         app.state.redis = build_redis(settings.redis_url)
+    # Counters must outlive nonces so Redis' volatile-ttl eviction drops nonces first.
+    counter_min_ttl = settings.nonce_ttl_seconds + 60
+    if settings.rate_limit_enabled:
+        app.state.rate_limiter = RateLimiter(
+            app.state.redis,
+            settings.rate_limit_requests,
+            settings.rate_limit_window_seconds,
+            min_key_ttl=counter_min_ttl,
+        )
+    if settings.attestation_enabled:
         app.state.nonce_store = NonceStore(app.state.redis, settings.nonce_ttl_seconds)
+        if settings.rate_limit_enabled:
+            app.state.nonce_rate_limiter = RateLimiter(
+                app.state.redis,
+                settings.nonce_rate_limit_requests,
+                settings.nonce_rate_limit_window_seconds,
+                prefix="noncelimit",
+                min_key_ttl=counter_min_ttl,
+            )
     yield
     app.state.model = None
     if app.state.redis is not None:
@@ -67,7 +90,9 @@ def ready(request: Request):
     return {"status": "ready"}
 
 
-@app.post("/v1/nonce", response_model=NonceResponse)
+@app.post(
+    "/v1/nonce", response_model=NonceResponse, dependencies=[Depends(enforce_nonce_rate_limit)]
+)
 def issue_nonce(request: Request, body: NonceRequest) -> NonceResponse:
     """Issue a single-use nonce for a Play Integrity request. Valid for NONCE_TTL_SECONDS."""
     settings = request.app.state.settings
@@ -84,11 +109,12 @@ def issue_nonce(request: Request, body: NonceRequest) -> NonceResponse:
 def predict(
     request: Request,
     files: Annotated[list[UploadFile], File()],
-    device_id: Annotated[str | None, Depends(require_attestation)],
+    device_id: Annotated[str | None, Depends(enforce_rate_limit)],
 ) -> PredictResponse:
     """Classify each uploaded (cropped) face image as real or spoof.
 
     Requires X-Device-Id, X-Nonce and X-Integrity-Token headers when attestation is enabled.
+    Limited to RATE_LIMIT_REQUESTS calls per device per RATE_LIMIT_WINDOW_SECONDS (429 after).
     """
     model: SpoofModel | None = getattr(request.app.state, "model", None)
     if model is None:

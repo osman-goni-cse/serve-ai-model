@@ -23,6 +23,18 @@ def test_defaults():
     assert s.max_image_bytes == 5 * 1024 * 1024
     assert s.attestation_enabled is True
     assert s.required_device_verdicts == ["MEETS_DEVICE_INTEGRITY"]
+    assert s.rate_limit_enabled is True
+    assert s.rate_limit_requests == 5
+    assert s.rate_limit_window_seconds == 86400
+    assert s.nonce_rate_limit_requests == 60
+    assert s.nonce_rate_limit_window_seconds == 60
+
+
+def test_rate_limit_configurable(monkeypatch):
+    monkeypatch.setenv("RATE_LIMIT_REQUESTS", "20")
+    monkeypatch.setenv("RATE_LIMIT_WINDOW_SECONDS", "3600")
+    s = Settings()
+    assert (s.rate_limit_requests, s.rate_limit_window_seconds) == (20, 3600)
 
 
 def test_attestation_requires_package_name(monkeypatch):
@@ -59,6 +71,9 @@ def test_env_overrides(monkeypatch):
         ("MAX_IMAGES", "0"),
         ("STD", "[0, 1, 1]"),
         ("MEAN", "[0.5, 0.5]"),
+        ("RATE_LIMIT_REQUESTS", "0"),
+        ("RATE_LIMIT_WINDOW_SECONDS", "-1"),
+        ("NONCE_RATE_LIMIT_REQUESTS", "0"),
     ],
 )
 def test_invalid_values_rejected(monkeypatch, name, value):
