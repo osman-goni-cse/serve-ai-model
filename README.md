@@ -52,12 +52,15 @@ App                                  API                          Google
 **Android client**
 - `device_id`: use `Settings.Secure.ANDROID_ID`. It's stable across reinstalls (resets on factory reset).
 - Use a *classic* Play Integrity request: `IntegrityTokenRequest.builder().setNonce(nonce)`. Get a new nonce for every predict call. Each nonce works once and expires after `NONCE_TTL_SECONDS`.
+- **Retrying:** a nonce is used up as soon as `/v1/predict` checks it, even if the call then fails (for example a `503` while Google is unavailable). This keeps a nonce from ever being replayed. Before any retry, get a new nonce and a new integrity token. Back off on `503` so you don't burn Play Integrity quota during an outage.
 
 **Server setup**
 1. In Play Console, link a Google Cloud project to the app and enable the Play Integrity API.
 2. Create a service account in that project, download its JSON key, and put it at `secrets/play-integrity.json`.
 3. Copy `.env.example` to `.env`, then set `ANDROID_PACKAGE_NAME` and (recommended) `ANDROID_CERT_SHA256_DIGESTS`. The digest values are listed in Play Console under *App integrity → App signing*.
 4. Run `docker compose up --build`.
+
+Redis stores only short-lived data, so persistence is off. Memory is capped at `REDIS_MAXMEMORY` (default `256mb`, roughly a million outstanding nonces). When the cap is reached, Redis evicts the keys closest to expiry first, so a flood of `/v1/nonce` calls can't take the server down. For a managed Redis, set the same `maxmemory` and `maxmemory-policy volatile-ttl`.
 
 For local development without a device, set `ATTESTATION_ENABLED=false`.
 

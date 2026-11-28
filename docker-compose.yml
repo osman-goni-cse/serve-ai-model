@@ -15,7 +15,18 @@ services:
 
   redis:
     image: redis:7.4-alpine
-    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    # Cap memory so a flood of /v1/nonce calls can't exhaust the host. When full, Redis evicts
+    # the keys closest to expiry first (old nonces), not the longer-lived ones.
+    command:
+      - redis-server
+      - --save
+      - ""
+      - --appendonly
+      - "no"
+      - --maxmemory
+      - ${REDIS_MAXMEMORY:-256mb}
+      - --maxmemory-policy
+      - volatile-ttl
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
