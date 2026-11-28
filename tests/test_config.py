@@ -1,0 +1,52 @@
+from pathlib import Path
+
+import pytest
+from pydantic import ValidationError
+
+from app.config import Settings
+
+
+def test_defaults():
+    s = Settings()
+    assert s.model_path == Path("/models/model.xml")
+    assert s.device == "CPU"
+    assert s.input_size is None
+    assert s.color_order == "RGB"
+    assert s.real_class_index == 1
+    assert s.threshold == 0.5
+    assert s.max_images == 10
+    assert s.max_image_bytes == 5 * 1024 * 1024
+
+
+def test_env_overrides(monkeypatch):
+    monkeypatch.setenv("MODEL_PATH", "/tmp/m.xml")
+    monkeypatch.setenv("INPUT_SIZE", "128")
+    monkeypatch.setenv("MEAN", "[0.5, 0.5, 0.5]")
+    monkeypatch.setenv("STD", "[0.5, 0.5, 0.5]")
+    monkeypatch.setenv("COLOR_ORDER", "BGR")
+    monkeypatch.setenv("THRESHOLD", "0.8")
+    monkeypatch.setenv("MAX_IMAGES", "3")
+    s = Settings()
+    assert s.model_path == Path("/tmp/m.xml")
+    assert s.input_size == 128
+    assert s.mean == (0.5, 0.5, 0.5)
+    assert s.std == (0.5, 0.5, 0.5)
+    assert s.color_order == "BGR"
+    assert s.threshold == 0.8
+    assert s.max_images == 3
+
+
+@pytest.mark.parametrize(
+    "name,value",
+    [
+        ("THRESHOLD", "1.5"),
+        ("COLOR_ORDER", "RGBA"),
+        ("MAX_IMAGES", "0"),
+        ("STD", "[0, 1, 1]"),
+        ("MEAN", "[0.5, 0.5]"),
+    ],
+)
+def test_invalid_values_rejected(monkeypatch, name, value):
+    monkeypatch.setenv(name, value)
+    with pytest.raises(ValidationError):
+        Settings()
