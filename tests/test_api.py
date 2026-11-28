@@ -8,8 +8,9 @@ from tests.helpers import make_image_bytes
 
 @pytest.fixture(autouse=True)
 def no_attestation(monkeypatch):
-    # Prediction behaviour is tested here; attestation has its own tests.
+    # Prediction behaviour is tested here; attestation and rate limiting have their own tests.
     monkeypatch.setenv("ATTESTATION_ENABLED", "false")
+    monkeypatch.setenv("RATE_LIMIT_ENABLED", "false")
 
 
 @pytest.fixture

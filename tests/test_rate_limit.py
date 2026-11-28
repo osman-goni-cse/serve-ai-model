@@ -1,0 +1,204 @@
+import fakeredis
+import pytest
+import redis
+from fastapi.testclient import TestClient
+
+import app.main as main
+from app.config import get_settings
+from app.rate_limit import RateLimiter
+from tests.helpers import make_image_bytes
+
+DAY = 86400
+
+
+class Clock:
+    def __init__(self, t=1_800_000_000.0):
+        self.t = t
+
+    def __call__(self):
+        return self.t
+
+
+@pytest.fixture
+def clock():
+    return Clock()
+
+
+@pytest.fixture
+def limiter(clock):
+    return RateLimiter(fakeredis.FakeRedis(decode_responses=True), 5, DAY, clock=clock)
+
+
+# ---- limiter
+
+
+def test_allows_up_to_limit_then_blocks(limiter, clock):
+    remaining = []
+    for _ in range(5):
+        r = limiter.acquire("dev1")
+        assert r.allowed
+        remaining.append(r.remaining)
+        clock.t += 60
+    assert remaining == [4, 3, 2, 1, 0]
+
+    blocked = limiter.acquire("dev1")
+    assert not blocked.allowed
+    assert blocked.remaining == 0
+    assert blocked.retry_after == DAY - 5 * 60  # until the first call leaves the window
+
+
+def test_rolling_window_frees_oldest_call(limiter, clock):
+    start = clock.t
+    for i in range(5):
+        clock.t = start + i * 3600  # one call per hour
+        assert limiter.acquire("dev1").allowed
+
+    clock.t = start + DAY - 1
+    assert not limiter.acquire("dev1").allowed
+    clock.t = start + DAY + 1  # first call has aged out, others haven't
+    assert limiter.acquire("dev1").allowed
+    assert not limiter.acquire("dev1").allowed
+
+
+def test_blocked_calls_are_not_recorded(limiter, clock):
+    start = clock.t
+    for _ in range(5):
+        limiter.acquire("dev1")
+    for _ in range(10):
+        clock.t += 60
+        assert not limiter.acquire("dev1").allowed
+    clock.t = start + DAY + 1
+    assert limiter.acquire("dev1").remaining == 4  # hammering didn't extend the window
+
+
+def test_devices_are_independent(limiter):
+    for _ in range(5):
+        limiter.acquire("dev1")
+    assert not limiter.acquire("dev1").allowed
+    assert limiter.acquire("dev2").allowed
+
+
+def test_release_gives_slot_back(limiter):
+    results = [limiter.acquire("dev1") for _ in range(5)]
+    limiter.release("dev1", results[-1].token)
+    assert limiter.acquire("dev1").allowed
+    assert not limiter.acquire("dev1").allowed
+
+
+def test_key_expires_after_window(limiter):
+    limiter.acquire("dev1")
+    assert 0 < limiter._redis.ttl("ratelimit:dev1") <= DAY
+
+
+@pytest.mark.parametrize("limit", [1, 3, 10])
+def test_configurable_limit(clock, limit):
+    lim = RateLimiter(fakeredis.FakeRedis(decode_responses=True), limit, DAY, clock=clock)
+    assert sum(lim.acquire("dev1").allowed for _ in range(limit + 5)) == limit
+
+
+def test_lowering_limit_applies_to_existing_calls(clock):
+    r = fakeredis.FakeRedis(decode_responses=True)
+    for _ in range(4):
+        RateLimiter(r, 5, DAY, clock=clock).acquire("dev1")
+    assert not RateLimiter(r, 3, DAY, clock=clock).acquire("dev1").allowed
+    assert RateLimiter(r, 10, DAY, clock=clock).acquire("dev1").allowed
+
+
+# ---- API
+
+
+@pytest.fixture
+def fake_redis():
+    return fakeredis.FakeRedis(decode_responses=True)
+
+
+@pytest.fixture
+def client(dummy_model_path, monkeypatch, fake_redis, clock):
+    # Attestation off so X-Device-Id can be set directly; attestation has its own tests.
+    monkeypatch.setenv("MODEL_PATH", str(dummy_model_path))
+    monkeypatch.setenv("ATTESTATION_ENABLED", "false")
+    monkeypatch.setenv("RATE_LIMIT_REQUESTS", "5")
+    monkeypatch.setattr(main, "build_redis", lambda url: fake_redis)
+    get_settings.cache_clear()
+    with TestClient(main.app) as c:
+        c.app.state.rate_limiter._clock = clock
+        yield c
+    get_settings.cache_clear()
+
+
+def call(client, device="dev1", image=None):
+    files = [("files", ("a.jpg", image or make_image_bytes(), "image/jpeg"))]
+    headers = {"X-Device-Id": device} if device else {}
+    return client.post("/v1/predict", headers=headers, files=files)
+
+
+def test_sixth_call_gets_429(client, clock):
+    for i in range(5):
+        resp = call(client)
+        assert resp.status_code == 200
+        assert resp.headers["X-RateLimit-Limit"] == "5"
+        assert resp.headers["X-RateLimit-Remaining"] == str(4 - i)
+        clock.t += 10
+
+    resp = call(client)
+    assert resp.status_code == 429
+    assert resp.headers["Retry-After"] == str(DAY - 50)
+    assert resp.headers["X-RateLimit-Remaining"] == "0"
+    assert "5 calls per 86400s" in resp.json()["detail"]
+
+
+def test_allowed_again_after_window(client, clock):
+    start = clock.t
+    for _ in range(5):
+        call(client)
+    assert call(client).status_code == 429
+    clock.t = start + DAY + 1
+    assert call(client).status_code == 200
+
+
+def test_other_device_unaffected(client):
+    for _ in range(5):
+        call(client, "dev1")
+    assert call(client, "dev1").status_code == 429
+    assert call(client, "dev2").status_code == 200
+
+
+def test_invalid_upload_does_not_use_quota(client):
+    for _ in range(10):
+        assert call(client, image=b"not an image").status_code == 400
+    resp = call(client)
+    assert resp.status_code == 200
+    assert resp.headers["X-RateLimit-Remaining"] == "4"
+
+
+def test_device_id_required(client):
+    assert call(client, device=None).status_code == 401
+
+
+def test_redis_down_returns_503(client, monkeypatch):
+    def down(*a, **kw):
+        raise redis.ConnectionError("down")
+
+    monkeypatch.setattr(client.app.state.rate_limiter, "_script", down)
+    assert call(client).status_code == 503
+
+
+def test_limit_from_env(dummy_model_path, monkeypatch, fake_redis):
+    monkeypatch.setenv("MODEL_PATH", str(dummy_model_path))
+    monkeypatch.setenv("ATTESTATION_ENABLED", "false")
+    monkeypatch.setenv("RATE_LIMIT_REQUESTS", "2")
+    monkeypatch.setattr(main, "build_redis", lambda url: fake_redis)
+    get_settings.cache_clear()
+    with TestClient(main.app) as c:
+        assert [call(c).status_code for _ in range(3)] == [200, 200, 429]
+    get_settings.cache_clear()
+
+
+def test_disabled(dummy_model_path, monkeypatch):
+    monkeypatch.setenv("MODEL_PATH", str(dummy_model_path))
+    monkeypatch.setenv("ATTESTATION_ENABLED", "false")
+    monkeypatch.setenv("RATE_LIMIT_ENABLED", "false")
+    get_settings.cache_clear()
+    with TestClient(main.app) as c:
+        assert all(call(c, device=None).status_code == 200 for _ in range(7))
+    get_settings.cache_clear()

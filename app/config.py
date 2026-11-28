@@ -40,6 +40,11 @@ class Settings(BaseSettings):
     require_licensed: bool = False
     integrity_max_age_seconds: int = Field(default=300, gt=0)
 
+    # Per-device rate limiting on /v1/predict (rolling window). Change via env, no code change.
+    rate_limit_enabled: bool = True
+    rate_limit_requests: int = Field(default=5, gt=0)
+    rate_limit_window_seconds: int = Field(default=86400, gt=0)
+
     model_config = {"protected_namespaces": ()}
 
     @model_validator(mode="after")
