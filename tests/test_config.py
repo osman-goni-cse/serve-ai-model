@@ -6,6 +6,11 @@ from pydantic import ValidationError
 from app.config import Settings
 
 
+@pytest.fixture(autouse=True)
+def package_name(monkeypatch):
+    monkeypatch.setenv("ANDROID_PACKAGE_NAME", "com.example.app")
+
+
 def test_defaults():
     s = Settings()
     assert s.model_path == Path("/models/model.xml")
@@ -16,6 +21,16 @@ def test_defaults():
     assert s.threshold == 0.5
     assert s.max_images == 10
     assert s.max_image_bytes == 5 * 1024 * 1024
+    assert s.attestation_enabled is True
+    assert s.required_device_verdicts == ["MEETS_DEVICE_INTEGRITY"]
+
+
+def test_attestation_requires_package_name(monkeypatch):
+    monkeypatch.delenv("ANDROID_PACKAGE_NAME")
+    with pytest.raises(ValidationError, match="ANDROID_PACKAGE_NAME"):
+        Settings()
+    monkeypatch.setenv("ATTESTATION_ENABLED", "false")
+    assert Settings().android_package_name is None
 
 
 def test_env_overrides(monkeypatch):

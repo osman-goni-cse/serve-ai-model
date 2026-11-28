@@ -2,7 +2,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings
 
 
@@ -27,7 +27,26 @@ class Settings(BaseSettings):
     max_images: int = Field(default=10, gt=0)
     max_image_bytes: int = Field(default=5 * 1024 * 1024, gt=0)
 
+    # Redis (nonces, rate limiting)
+    redis_url: str = "redis://localhost:6379/0"
+
+    # App attestation (Google Play Integrity). Credentials for Google's decode API come from
+    # Application Default Credentials (GOOGLE_APPLICATION_CREDENTIALS or workload identity).
+    attestation_enabled: bool = True
+    nonce_ttl_seconds: int = Field(default=300, gt=0)
+    android_package_name: str | None = None
+    android_cert_sha256_digests: list[str] = []  # empty = don't check signing cert
+    required_device_verdicts: list[str] = ["MEETS_DEVICE_INTEGRITY"]
+    require_licensed: bool = False
+    integrity_max_age_seconds: int = Field(default=300, gt=0)
+
     model_config = {"protected_namespaces": ()}
+
+    @model_validator(mode="after")
+    def attestation_needs_package(self) -> "Settings":
+        if self.attestation_enabled and not self.android_package_name:
+            raise ValueError("ANDROID_PACKAGE_NAME is required when ATTESTATION_ENABLED=true")
+        return self
 
     @field_validator("std")
     @classmethod
