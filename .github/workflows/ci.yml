@@ -15,3 +15,25 @@ jobs:
       - run: uv run ruff check .
       - run: uv run ruff format --check .
       - run: uv run pytest -q
+
+  docker:
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync --locked
+      - name: Generate dummy model and test image
+        run: |
+          uv run python scripts/make_dummy_model.py models
+          uv run python -c "from tests.helpers import make_image_bytes as m; open('face.jpg','wb').write(m())"
+      - run: docker build -t serve-ai-model .
+      - name: Smoke test
+        run: |
+          docker run -d --name api -p 8000:8000 -v "$PWD/models:/models:ro" serve-ai-model
+          for i in $(seq 30); do curl -sf localhost:8000/ready && break; sleep 1; done
+          curl -sf localhost:8000/health
+          curl -sf -F files=@face.jpg -F files=@face.jpg localhost:8000/v1/predict | tee out.json
+          python3 -c "import json; assert len(json.load(open('out.json'))['results']) == 2"
+      - if: failure()
+        run: docker logs api
