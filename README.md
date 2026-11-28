@@ -86,6 +86,8 @@ The new limit applies straight away to calls already made: lowering it can block
 
 **Behind a load balancer or reverse proxy**, set `FORWARDED_ALLOW_IPS` to the proxy's address(es), e.g. `FORWARDED_ALLOW_IPS=10.0.0.0/8`. Uvicorn then takes the real client IP from `X-Forwarded-For`. Without it, every request appears to come from the proxy and all users share one limit. `X-Forwarded-For` is ignored from any other source, so clients can't spoof their IP.
 
+Rate-limit counters are always kept longer than nonces (at least `NONCE_TTL_SECONDS` + 60s). Because Redis evicts the keys closest to expiry first, a nonce flood that fills memory pushes out nonces and never the counters.
+
 ## Run locally
 
 ```bash

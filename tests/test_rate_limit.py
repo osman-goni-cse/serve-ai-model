@@ -103,6 +103,26 @@ def test_key_expires_after_window(limiter):
     assert 0 < limiter._redis.ttl("ratelimit:dev1") <= DAY
 
 
+def test_min_key_ttl_keeps_short_window_counters_alive(clock):
+    r = fakeredis.FakeRedis(decode_responses=True)
+    lim = RateLimiter(r, 5, 60, clock=clock, prefix="noncelimit", min_key_ttl=360)
+    lim.acquire("1.2.3.4")
+    assert 300 < r.ttl("noncelimit:1.2.3.4") <= 360
+    # The window itself is still 60s
+    for _ in range(4):
+        lim.acquire("1.2.3.4")
+    assert not lim.acquire("1.2.3.4").allowed
+    clock.t += 61
+    assert lim.acquire("1.2.3.4").allowed
+
+
+def test_counters_outlive_nonces_in_app(attested_client):
+    r = attested_client.app.state.redis
+    n = nonce(attested_client).json()["nonce"]
+    nonce_ttl = r.ttl(f"nonce:{n}")
+    assert r.ttl("noncelimit:testclient") > nonce_ttl
+
+
 @pytest.mark.parametrize("limit", [1, 3, 10])
 def test_configurable_limit(clock, limit):
     lim = RateLimiter(fakeredis.FakeRedis(decode_responses=True), limit, DAY, clock=clock)
@@ -186,6 +206,12 @@ def test_invalid_upload_does_not_use_quota(client):
 
 def test_device_id_required(client):
     assert call(client, device=None).status_code == 401
+
+
+@pytest.mark.parametrize("device", ["has space", "a:b", "x" * 129])
+def test_invalid_device_id_rejected_without_attestation(client, device, fake_redis):
+    assert call(client, device=device).status_code in (401, 422)  # >128 chars fails the header
+    assert fake_redis.keys("ratelimit:*") == []
 
 
 def test_redis_down_returns_503(client, monkeypatch):

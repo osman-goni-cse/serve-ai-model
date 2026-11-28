@@ -6,6 +6,8 @@ across any number of API replicas.
 """
 
 import logging
+import math
+import re
 import time
 import uuid
 from collections.abc import Iterator
@@ -15,18 +17,18 @@ from typing import Annotated
 import redis
 from fastapi import Depends, HTTPException, Request, Response, status
 
-from app.attestation import require_attestation
+from app.attestation import DEVICE_ID_PATTERN, require_attestation
 
 logger = logging.getLogger(__name__)
 
 _ACQUIRE = """
-local key, now, window, limit, member = KEYS[1], tonumber(ARGV[1]), tonumber(ARGV[2]),
-    tonumber(ARGV[3]), ARGV[4]
+local key, now, window, limit, member, key_ttl = KEYS[1], tonumber(ARGV[1]),
+    tonumber(ARGV[2]), tonumber(ARGV[3]), ARGV[4], tonumber(ARGV[5])
 redis.call('ZREMRANGEBYSCORE', key, '-inf', now - window)
 local count = redis.call('ZCARD', key)
 if count < limit then
     redis.call('ZADD', key, now, member)
-    redis.call('EXPIRE', key, math.ceil(window))
+    redis.call('EXPIRE', key, key_ttl)
     return {1, limit - count - 1, 0}
 end
 -- The next slot frees when entry (count - limit) leaves the window (count > limit if lowered).
@@ -52,8 +54,12 @@ class RateLimiter:
         window_seconds: int,
         clock=time.time,
         prefix: str = "ratelimit",
+        min_key_ttl: int = 0,
     ):
+        """min_key_ttl: keep counter keys at least this long. Set it above the nonce TTL so that
+        Redis' volatile-ttl eviction drops nonces before counters under memory pressure."""
         self._redis = client
+        self._key_ttl = max(math.ceil(window_seconds), min_key_ttl)
         self._prefix = prefix
         self._script = client.register_script(_ACQUIRE)
         self.limit = limit
@@ -68,7 +74,7 @@ class RateLimiter:
         token = uuid.uuid4().hex
         allowed, remaining, retry_after = self._script(
             keys=[self._key(subject)],
-            args=[self._clock(), self.window_seconds, self.limit, token],
+            args=[self._clock(), self.window_seconds, self.limit, token, self._key_ttl],
         )
         return RateLimitResult(bool(allowed), self.limit, int(remaining), int(retry_after), token)
 
@@ -112,6 +118,9 @@ def enforce_rate_limit(
         return
     if not device_id:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "X-Device-Id header is required")
+    # Already checked when attestation is on; with it off this keeps Redis key names clean.
+    if not re.fullmatch(DEVICE_ID_PATTERN, device_id):
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "invalid X-Device-Id")
 
     result, headers = _charge(limiter, device_id, "device")
     response.headers.update(headers)

@@ -40,9 +40,14 @@ async def lifespan(app: FastAPI):
     # Redis last, so a failure above doesn't leave a client open.
     if settings.attestation_enabled or settings.rate_limit_enabled:
         app.state.redis = build_redis(settings.redis_url)
+    # Counters must outlive nonces so Redis' volatile-ttl eviction drops nonces first.
+    counter_min_ttl = settings.nonce_ttl_seconds + 60
     if settings.rate_limit_enabled:
         app.state.rate_limiter = RateLimiter(
-            app.state.redis, settings.rate_limit_requests, settings.rate_limit_window_seconds
+            app.state.redis,
+            settings.rate_limit_requests,
+            settings.rate_limit_window_seconds,
+            min_key_ttl=counter_min_ttl,
         )
     if settings.attestation_enabled:
         app.state.nonce_store = NonceStore(app.state.redis, settings.nonce_ttl_seconds)
@@ -52,6 +57,7 @@ async def lifespan(app: FastAPI):
                 settings.nonce_rate_limit_requests,
                 settings.nonce_rate_limit_window_seconds,
                 prefix="noncelimit",
+                min_key_ttl=counter_min_ttl,
             )
     yield
     app.state.model = None
