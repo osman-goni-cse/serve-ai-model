@@ -71,6 +71,19 @@ def test_blocked_calls_are_not_recorded(limiter, clock):
     assert limiter.acquire("dev1").remaining == 4  # hammering didn't extend the window
 
 
+def test_retry_after_when_limit_lowered(clock):
+    r = fakeredis.FakeRedis(decode_responses=True)
+    old = RateLimiter(r, 5, DAY, clock=clock)
+    for _ in range(5):
+        assert old.acquire("dev1").allowed
+        clock.t += 100
+    new = RateLimiter(r, 2, DAY, clock=clock)
+    blocked = new.acquire("dev1")
+    assert not blocked.allowed
+    clock.t += blocked.retry_after
+    assert new.acquire("dev1").allowed  # Retry-After pointed at the slot that actually frees
+
+
 def test_devices_are_independent(limiter):
     for _ in range(5):
         limiter.acquire("dev1")

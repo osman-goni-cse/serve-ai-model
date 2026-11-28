@@ -6,7 +6,6 @@ across any number of API replicas.
 """
 
 import logging
-import math
 import time
 import uuid
 from collections.abc import Iterator
@@ -30,7 +29,8 @@ if count < limit then
     redis.call('EXPIRE', key, math.ceil(window))
     return {1, limit - count - 1, 0}
 end
-local oldest = redis.call('ZRANGE', key, 0, 0, 'WITHSCORES')
+-- The next slot frees when entry (count - limit) leaves the window (count > limit if lowered).
+local oldest = redis.call('ZRANGE', key, count - limit, count - limit, 'WITHSCORES')
 return {0, 0, math.ceil(tonumber(oldest[2]) + window - now)}
 """
 
@@ -95,7 +95,7 @@ def _charge(limiter: RateLimiter, subject: str, what: str) -> tuple[RateLimitRes
         raise HTTPException(
             status.HTTP_429_TOO_MANY_REQUESTS,
             f"limit of {result.limit} calls per {limiter.window_seconds}s reached",
-            headers={**headers, "Retry-After": str(max(1, math.ceil(result.retry_after)))},
+            headers={**headers, "Retry-After": str(max(1, result.retry_after))},
         )
     return result, headers
 
