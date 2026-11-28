@@ -11,7 +11,7 @@ from app.attestation import NonceStore, PlayIntegrityDecoder
 from app.config import Settings, get_settings
 from app.model import SpoofModel
 from app.preprocess import InvalidImageError, preprocess
-from app.rate_limit import RateLimiter, enforce_rate_limit
+from app.rate_limit import RateLimiter, enforce_nonce_rate_limit, enforce_rate_limit
 from app.schemas import NonceRequest, NonceResponse, Prediction, PredictResponse
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -33,6 +33,7 @@ async def lifespan(app: FastAPI):
     app.state.settings = settings
     app.state.redis = None
     app.state.rate_limiter = None
+    app.state.nonce_rate_limiter = None
     app.state.model = SpoofModel(settings.model_path, settings.device, settings.real_class_index)
     if settings.attestation_enabled:
         app.state.integrity_decoder = build_integrity_decoder(settings)
@@ -45,6 +46,13 @@ async def lifespan(app: FastAPI):
         )
     if settings.attestation_enabled:
         app.state.nonce_store = NonceStore(app.state.redis, settings.nonce_ttl_seconds)
+        if settings.rate_limit_enabled:
+            app.state.nonce_rate_limiter = RateLimiter(
+                app.state.redis,
+                settings.nonce_rate_limit_requests,
+                settings.nonce_rate_limit_window_seconds,
+                prefix="noncelimit",
+            )
     yield
     app.state.model = None
     if app.state.redis is not None:
@@ -76,7 +84,9 @@ def ready(request: Request):
     return {"status": "ready"}
 
 
-@app.post("/v1/nonce", response_model=NonceResponse)
+@app.post(
+    "/v1/nonce", response_model=NonceResponse, dependencies=[Depends(enforce_nonce_rate_limit)]
+)
 def issue_nonce(request: Request, body: NonceRequest) -> NonceResponse:
     """Issue a single-use nonce for a Play Integrity request. Valid for NONCE_TTL_SECONDS."""
     settings = request.app.state.settings

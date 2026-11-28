@@ -202,3 +202,70 @@ def test_disabled(dummy_model_path, monkeypatch):
     with TestClient(main.app) as c:
         assert all(call(c, device=None).status_code == 200 for _ in range(7))
     get_settings.cache_clear()
+
+
+def test_prefixes_keep_limits_separate(clock):
+    r = fakeredis.FakeRedis(decode_responses=True)
+    device = RateLimiter(r, 1, DAY, clock=clock)
+    nonce = RateLimiter(r, 1, 60, clock=clock, prefix="noncelimit")
+    assert device.acquire("same-id").allowed
+    assert nonce.acquire("same-id").allowed  # different key space
+    assert not device.acquire("same-id").allowed
+    assert not nonce.acquire("same-id").allowed
+
+
+# ---- /v1/nonce per-IP limit (attestation + rate limiting on)
+
+
+@pytest.fixture
+def attested_client(dummy_model_path, monkeypatch, fake_redis, clock):
+    from tests.attestation_helpers import PACKAGE
+    from tests.test_attestation_api import FakeDecoder
+
+    monkeypatch.setenv("MODEL_PATH", str(dummy_model_path))
+    monkeypatch.setenv("ANDROID_PACKAGE_NAME", PACKAGE)
+    monkeypatch.setenv("NONCE_RATE_LIMIT_REQUESTS", "3")
+    monkeypatch.setenv("NONCE_RATE_LIMIT_WINDOW_SECONDS", "60")
+    monkeypatch.setattr(main, "build_redis", lambda url: fake_redis)
+    monkeypatch.setattr(main, "build_integrity_decoder", lambda s: FakeDecoder())
+    get_settings.cache_clear()
+    with TestClient(main.app) as c:
+        c.app.state.nonce_rate_limiter._clock = clock
+        yield c
+    get_settings.cache_clear()
+
+
+def nonce(client, device="dev1"):
+    return client.post("/v1/nonce", json={"device_id": device})
+
+
+def test_nonce_limited_per_ip(attested_client, clock):
+    for i in range(3):
+        resp = nonce(attested_client, device=f"dev{i}")  # different devices, same IP
+        assert resp.status_code == 200
+        assert resp.headers["X-RateLimit-Limit"] == "3"
+        assert resp.headers["X-RateLimit-Remaining"] == str(2 - i)
+
+    resp = nonce(attested_client, device="dev9")
+    assert resp.status_code == 429
+    assert resp.headers["Retry-After"] == "60"
+    assert len(attested_client.app.state.redis.keys("nonce:*")) == 3  # blocked call stored nothing
+
+    clock.t += 61
+    assert nonce(attested_client).status_code == 200
+
+
+def test_nonce_limit_independent_of_predict_limit(attested_client):
+    # Exhausting nonces for the IP must not touch the device's predict quota, and vice versa.
+    n = nonce(attested_client).json()["nonce"]
+    files = [("files", ("a.jpg", make_image_bytes(), "image/jpeg"))]
+    headers = {"X-Device-Id": "dev1", "X-Nonce": n, "X-Integrity-Token": n}
+    resp = attested_client.post("/v1/predict", headers=headers, files=files)
+    assert resp.status_code == 200
+    assert resp.headers["X-RateLimit-Limit"] == "5"
+    assert resp.headers["X-RateLimit-Remaining"] == "4"
+
+
+def test_nonce_unlimited_when_rate_limiting_disabled(attested_client, monkeypatch):
+    monkeypatch.setattr(attested_client.app.state, "nonce_rate_limiter", None)
+    assert all(nonce(attested_client).status_code == 200 for _ in range(10))

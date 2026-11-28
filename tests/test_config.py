@@ -26,6 +26,8 @@ def test_defaults():
     assert s.rate_limit_enabled is True
     assert s.rate_limit_requests == 5
     assert s.rate_limit_window_seconds == 86400
+    assert s.nonce_rate_limit_requests == 60
+    assert s.nonce_rate_limit_window_seconds == 60
 
 
 def test_rate_limit_configurable(monkeypatch):
@@ -71,6 +73,7 @@ def test_env_overrides(monkeypatch):
         ("MEAN", "[0.5, 0.5]"),
         ("RATE_LIMIT_REQUESTS", "0"),
         ("RATE_LIMIT_WINDOW_SECONDS", "-1"),
+        ("NONCE_RATE_LIMIT_REQUESTS", "0"),
     ],
 )
 def test_invalid_values_rejected(monkeypatch, name, value):

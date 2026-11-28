@@ -45,29 +45,59 @@ class RateLimitResult:
 
 
 class RateLimiter:
-    def __init__(self, client: redis.Redis, limit: int, window_seconds: int, clock=time.time):
+    def __init__(
+        self,
+        client: redis.Redis,
+        limit: int,
+        window_seconds: int,
+        clock=time.time,
+        prefix: str = "ratelimit",
+    ):
         self._redis = client
+        self._prefix = prefix
         self._script = client.register_script(_ACQUIRE)
         self.limit = limit
         self.window_seconds = window_seconds
         self._clock = clock
 
-    @staticmethod
-    def _key(device_id: str) -> str:
-        return f"ratelimit:{device_id}"
+    def _key(self, subject: str) -> str:
+        return f"{self._prefix}:{subject}"
 
-    def acquire(self, device_id: str) -> RateLimitResult:
-        """Record one call for the device if it is under the limit."""
+    def acquire(self, subject: str) -> RateLimitResult:
+        """Record one call for the subject (device id, IP, ...) if it is under the limit."""
         token = uuid.uuid4().hex
         allowed, remaining, retry_after = self._script(
-            keys=[self._key(device_id)],
+            keys=[self._key(subject)],
             args=[self._clock(), self.window_seconds, self.limit, token],
         )
         return RateLimitResult(bool(allowed), self.limit, int(remaining), int(retry_after), token)
 
-    def release(self, device_id: str, token: str) -> None:
+    def release(self, subject: str, token: str) -> None:
         """Give back a recorded call (e.g. the request failed validation)."""
-        self._redis.zrem(self._key(device_id), token)
+        self._redis.zrem(self._key(subject), token)
+
+
+def _charge(limiter: RateLimiter, subject: str, what: str) -> tuple[RateLimitResult, dict]:
+    """Record a call or raise 429/503. Returns the result and the rate-limit headers."""
+    try:
+        result = limiter.acquire(subject)
+    except redis.RedisError as exc:
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE, "rate limiter unavailable"
+        ) from exc
+
+    headers = {
+        "X-RateLimit-Limit": str(result.limit),
+        "X-RateLimit-Remaining": str(result.remaining),
+    }
+    if not result.allowed:
+        logger.info("rate limit exceeded for %s %s", what, subject)
+        raise HTTPException(
+            status.HTTP_429_TOO_MANY_REQUESTS,
+            f"limit of {result.limit} calls per {limiter.window_seconds}s reached",
+            headers={**headers, "Retry-After": str(max(1, math.ceil(result.retry_after)))},
+        )
+    return result, headers
 
 
 def enforce_rate_limit(
@@ -83,24 +113,7 @@ def enforce_rate_limit(
     if not device_id:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "X-Device-Id header is required")
 
-    try:
-        result = limiter.acquire(device_id)
-    except redis.RedisError as exc:
-        raise HTTPException(
-            status.HTTP_503_SERVICE_UNAVAILABLE, "rate limiter unavailable"
-        ) from exc
-
-    headers = {
-        "X-RateLimit-Limit": str(result.limit),
-        "X-RateLimit-Remaining": str(result.remaining),
-    }
-    if not result.allowed:
-        logger.info("rate limit exceeded for device %s", device_id)
-        raise HTTPException(
-            status.HTTP_429_TOO_MANY_REQUESTS,
-            f"limit of {result.limit} calls per {limiter.window_seconds}s reached",
-            headers={**headers, "Retry-After": str(max(1, math.ceil(result.retry_after)))},
-        )
+    result, headers = _charge(limiter, device_id, "device")
     response.headers.update(headers)
 
     try:
@@ -112,3 +125,17 @@ def enforce_rate_limit(
         except redis.RedisError:
             logger.warning("could not release rate-limit slot for device %s", device_id)
         raise
+
+
+def enforce_nonce_rate_limit(request: Request, response: Response) -> None:
+    """Per-client-IP limit on nonce issuance, so the open /v1/nonce endpoint can't be flooded.
+
+    Behind a load balancer, set FORWARDED_ALLOW_IPS so uvicorn uses the real client IP from
+    X-Forwarded-For instead of the balancer's address.
+    """
+    limiter: RateLimiter | None = getattr(request.app.state, "nonce_rate_limiter", None)
+    if limiter is None:
+        return
+    ip = request.client.host if request.client else "unknown"
+    _, headers = _charge(limiter, ip, "ip")
+    response.headers.update(headers)

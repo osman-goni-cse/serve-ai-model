@@ -44,6 +44,10 @@ class Settings(BaseSettings):
     rate_limit_enabled: bool = True
     rate_limit_requests: int = Field(default=5, gt=0)
     rate_limit_window_seconds: int = Field(default=86400, gt=0)
+    # Per-client-IP limit on /v1/nonce (applies when rate limiting and attestation are on).
+    # Generous by default: many mobile users can share one carrier IP.
+    nonce_rate_limit_requests: int = Field(default=60, gt=0)
+    nonce_rate_limit_window_seconds: int = Field(default=60, gt=0)
 
     model_config = {"protected_namespaces": ()}
 

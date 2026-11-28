@@ -80,6 +80,12 @@ RATE_LIMIT_WINDOW_SECONDS=86400 # window length (86400 = 24h, 3600 = 1h)
 ```
 The new limit applies straight away to calls already made: lowering it can block a device right away, and raising it frees slots right away.
 
+### Nonce endpoint limit
+
+`/v1/nonce` has to be open (the app calls it before it can attest), so it's limited **per client IP** instead: 60 nonces per 60 seconds by default. That's generous on purpose, because many mobile users can share one carrier IP. Over the limit it returns `429` with `Retry-After`.
+
+**Behind a load balancer or reverse proxy**, set `FORWARDED_ALLOW_IPS` to the proxy's address(es), e.g. `FORWARDED_ALLOW_IPS=10.0.0.0/8`. Uvicorn then takes the real client IP from `X-Forwarded-For`. Without it, every request appears to come from the proxy and all users share one limit. `X-Forwarded-For` is ignored from any other source, so clients can't spoof their IP.
+
 ## Run locally
 
 ```bash
@@ -126,6 +132,9 @@ The model must take one NCHW image input (e.g. `[1,3,224,224]`) and return one `
 | `RATE_LIMIT_ENABLED` | `true`                | Enforce per-device limit on `/v1/predict`     |
 | `RATE_LIMIT_REQUESTS` | `5`                  | Calls allowed per device per window           |
 | `RATE_LIMIT_WINDOW_SECONDS` | `86400`        | Rolling window length in seconds              |
+| `NONCE_RATE_LIMIT_REQUESTS` | `60`           | Nonces per client IP per window               |
+| `NONCE_RATE_LIMIT_WINDOW_SECONDS` | `60`     | Nonce limit window in seconds                 |
+| `FORWARDED_ALLOW_IPS` | `127.0.0.1,::1`      | Proxies trusted for `X-Forwarded-For` (uvicorn) |
 | `ATTESTATION_ENABLED` | `true`               | Require Play Integrity attestation on `/v1/predict` |
 | `ANDROID_PACKAGE_NAME` | — (required if enabled) | App package name                        |
 | `ANDROID_CERT_SHA256_DIGESTS` | `[]`         | Allowed signing-cert digests; empty = don't check |
